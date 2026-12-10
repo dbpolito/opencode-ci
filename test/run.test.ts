@@ -10,7 +10,7 @@ test("drains a delayed terminal failure after session.wait settles without an as
   const waited = deferred()
   f.messages.set("root", [])
   f.sessions.set("root", { id: "root", outcome: "failed" })
-  f.client.session.wait.mockImplementation(async () => { waited.resolve() })
+  f.client.experimental.session.wait.mockImplementation(async () => { waited.resolve() })
   f.client.event.subscribe = async function* ({ signal }) {
     yield { type: "server.connected", data: {} }
     await waited.promise
@@ -66,6 +66,26 @@ test("selects variants and prints reasoning only when requested", async () => {
     expect(f.client.session.create.mock.calls[0]?.[0]).toMatchObject({ model: { providerID: "openai", id: "test-model", variant: "high" } })
     expect(f.output.join("").includes("Thinking: checking changes")).toBe(thinking)
   }
+})
+
+test("waits for a requested model that the provider publishes after startup", async () => {
+  const f = fixture({ model: "claude-agent/opus#high" })
+  let calls = 0
+  f.client.model.list.mockImplementation(async () => ({
+    data: ++calls < 2 ? [] : [{ providerID: "claude-agent", id: "opus" }],
+  }))
+  await f.execute()
+  expect(calls).toBe(2)
+  expect(f.output.join("")).toContain("Waiting for model claude-agent/opus")
+  expect(f.client.session.create.mock.calls[0]?.[0]).toMatchObject({ model: { providerID: "claude-agent", id: "opus", variant: "high" } })
+})
+
+test("stops waiting for an unknown model and lets the session report it", async () => {
+  const f = fixture({ model: "claude-agent/missing", modelWait: 0 })
+  f.client.model.list.mockImplementation(async () => ({ data: [] }))
+  await f.execute()
+  expect(f.client.model.list).toHaveBeenCalledTimes(1)
+  expect(f.client.session.create).toHaveBeenCalled()
 })
 
 test("variant alone selects the default model", async () => {
@@ -165,7 +185,7 @@ test("rejects permissions and interrupts promptly, or approves once with --auto"
 test("aborting interrupts the active session and cancels its wait", async () => {
   const controller = new AbortController()
   const f = fixture({ signal: controller.signal })
-  f.client.session.wait.mockImplementation(async (_, request) => {
+  f.client.experimental.session.wait.mockImplementation(async (_, request) => {
     controller.abort(new Error("SIGTERM"))
     request?.signal?.throwIfAborted()
   })
@@ -195,7 +215,7 @@ test("stream disconnection aborts outstanding requests instead of waiting for ti
     yield { type: "server.connected", data: {} }
     await f.prompted.promise
   }
-  f.client.session.wait.mockImplementation(async (_, request) => {
+  f.client.experimental.session.wait.mockImplementation(async (_, request) => {
     await aborted(request!.signal!)
     request!.signal!.throwIfAborted()
   })

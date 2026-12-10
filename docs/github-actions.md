@@ -7,7 +7,7 @@ Start with the workflows in this repository:
 - [Published package check](https://github.com/dbpolito/opencode-ci/blob/main/.github/workflows/opencode-smoke.yml): asks `opencode-ci@latest` to say hi daily or on manual dispatch, without building the checkout.
 - [CI checks](https://github.com/dbpolito/opencode-ci/blob/main/.github/workflows/ci.yml): tests, typecheck, Node smoke test, and package validation.
 
-For another repository, replace `node dist/cli.js` with `npx --yes opencode-ci@latest` and remove the Bun install/build steps. Keep the skill installation and member checks.
+For another repository, update the `github.repository` guard to name that repository, replace `node dist/cli.js` with `npx --yes opencode-ci@latest`, and remove the Bun install/build steps. Keep the skill installation, same-repository head check, and member checks.
 
 ## OAuth
 
@@ -49,7 +49,7 @@ Set `OPENAI_API_KEY` as a repository secret and `OPENCODE_MODEL` as a repository
 
 ## Trust and artifacts
 
-Automatic reviews only run for non-draft, same-repository PRs whose author association is `OWNER` or `MEMBER`. Forks and outside collaborators are excluded. Repository write access is required to manually dispatch auth refreshes or rerun workflows. Daily auth runs use trusted default-branch code; ordinary CI checks run for all PRs without auth secrets.
+The review job only runs on `dbpolito/opencode-ci`. It accepts non-draft PRs from branches in that repository whose author association is `OWNER` or `MEMBER`. Fork copies and PRs from forks are excluded. Repository write access is required to manually dispatch auth refreshes or rerun workflows. Daily auth runs use trusted default-branch code; ordinary CI checks run for all PRs without auth secrets.
 
 Only expose credentials to code and PR authors you trust. Never cache, log, or upload credential files. Sanitize captured logs before uploading them; console masking does not protect artifacts. See [credential safety and incident mitigation](security.md).
 

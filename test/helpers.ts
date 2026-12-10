@@ -59,10 +59,6 @@ export function fixture(options: Partial<RunOptions> = {}) {
       create: mock(async (value: unknown) => ({ id: "root" })),
       command: mock(async (value: unknown) => { prompted.resolve() }),
       prompt: mock(async (value: unknown) => { prompted.resolve() }),
-      wait: mock(async ({ sessionID }: { sessionID: string }, request?: { signal?: AbortSignal }) => {
-        if (sessionID === "root") await (request?.signal ? Promise.race([eventsDone.promise, aborted(request.signal)]) : eventsDone.promise)
-        request?.signal?.throwIfAborted()
-      }),
       list: mock(async ({ parentID }: { parentID: string }) => ({
         data: [...sessions.values()].filter((session) => session.parentID === parentID), cursor: { next: null as string | null },
       })),
@@ -73,8 +69,19 @@ export function fixture(options: Partial<RunOptions> = {}) {
         cancel: mock(async (value: { sessionID: string; formID: string }, request?: unknown) => {}),
       },
     },
+    experimental: {
+      session: {
+        wait: mock(async ({ sessionID }: { sessionID: string }, request?: { signal?: AbortSignal }) => {
+          if (sessionID === "root") await (request?.signal ? Promise.race([eventsDone.promise, aborted(request.signal)]) : eventsDone.promise)
+          request?.signal?.throwIfAborted()
+        }),
+      },
+    },
     skill: { list: mock(async () => ({ data: [{ id: "review" }] })) },
-    model: { default: mock(async () => ({ data: { providerID: "openai", id: "test-model" } })) },
+    model: {
+      default: mock(async () => ({ data: { providerID: "openai", id: "test-model" } })),
+      list: mock(async (value: unknown, request?: unknown) => ({ data: [{ providerID: "openai", id: "test-model" }] })),
+    },
     permission: {
       list: mock(async (): Promise<{ id: string; sessionID: string; action: string; resources: string[] }[]> => []),
       reply: mock(async (value: unknown) => {}),

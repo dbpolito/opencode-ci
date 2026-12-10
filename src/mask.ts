@@ -29,7 +29,7 @@ export function createMask(env: NodeJS.ProcessEnv = process.env) {
         if (credential.type === "oauth") {
           add(credential.access)
           add(credential.refresh)
-        } else {
+        } else if (credential.type === "key") {
           add(credential.key)
           addStrings(credential.configuration)
         }

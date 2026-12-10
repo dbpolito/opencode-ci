@@ -1,6 +1,6 @@
 # OpenCode's native auth import/export
 
-The CLI import/export behavior below was checked against OpenCode commit `4c33a253aa` (September 29, 2026, [PR #52139](https://github.com/anomalyco/opencode/pull/52139)). The SDK review was updated for `@opencode/sdk@2.2.6`; the published [API reference](https://opencode.ai/docs/api) now includes credential list/create/update endpoints.
+The CLI import/export behavior below was checked against OpenCode commit `4c33a253aa` (September 29, 2026, [PR #52139](https://github.com/anomalyco/opencode/pull/52139)). The runner uses `@opencode/sdk@2.5.1` and the SDK's `credential.create()` method to seed its temporary host.
 
 ## Commands
 
@@ -33,16 +33,6 @@ Repeated import does **not** update rotated tokens. It is a transfer tool, not c
 
 Our current auth file is an object keyed by integration ID with one credential value per integration. Native exports are not accepted by `parseAuth` as-is. Do not substitute a native export in the current workflow.
 
-The current SDK exposes `credential.list()` and `credential.create()`. They are candidates for replacing database access, but not a drop-in replacement for all of it:
+Older key credentials may have setup-form answers in `configuration`. The runner accepts them and merges them into `metadata` for the SDK, with the legacy answers taking precedence on conflicts.
 
-- Before every output write, masking synchronously reads committed credentials so rotated tokens cannot be printed while an asynchronous credential refresh is pending. The runner reuses one read-only connection and prepared query for those reads, including shutdown and write-back.
-- The runner's key credential format accepts `configuration`; the SDK's current credential schema does not. Moving writes to the API must not silently drop existing fields.
-- Local `auth export --db` deliberately reads the source database read-only, without starting a service or applying migrations.
-
-A follow-up could:
-
-- Accept native exports alongside existing auth JSON, choosing the selected account for each integration.
-- Seed the private run host with `credential.create()` once credential formats are reconciled. Use `credential.list()` only where asynchronous reads do not weaken pre-output masking or shutdown write-back.
-- Keep local masking up to date before output, retain old masks, and save write-back files atomically with mode `0600`.
-
-Moving seeding to the API would reduce our dependency on OpenCode's SQLite layout. Removing synchronous reads needs a masking design that also covers newly rotated tokens before any diagnostic output. Calling the OpenCode CLI during a run would add an installation/service dependency without solving token write-back.
+The runner still uses a read-only SQLite connection before every output write. This lets it mask newly committed tokens synchronously; the SDK's asynchronous `credential.list()` is not a drop-in replacement. The same reader handles shutdown, refreshed credential write-back, and local `auth export --db`, which never starts a service or applies migrations to the source database.

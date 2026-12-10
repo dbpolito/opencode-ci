@@ -40,6 +40,20 @@ The runner reads `~/opencode-ci.auth.json` by default and saves rotated tokens t
 
 Newer OpenCode checkouts also have native `auth import` / `auth export` commands. Their format differs from this runner's; [see compatibility and the proposed SDK integration](docs/native-auth.md).
 
+## Claude Agent
+
+[Claude Agent](https://opencode.ai/docs/claude-agent) runs Claude Code on the CI host. Install Claude Code, give it a login, and connect the integration with an `external` credential. It holds no secret.
+
+```sh
+curl -fsSL https://claude.ai/install.sh | bash
+export CLAUDE_CODE_OAUTH_TOKEN=...   # from `claude setup-token`, or use ANTHROPIC_API_KEY
+export CLAUDE_AGENT_AUTH='{"claude-agent":{"type":"external","methodID":"claude-login"}}'
+npx --yes -p opencode-ci -p @anthropic-ai/claude-agent-sdk@0.3.301 opencode-ci run \
+  --auth-env CLAUDE_AGENT_AUTH --model 'claude-agent/opus#high' 'Review this repository'
+```
+
+`@anthropic-ai/claude-agent-sdk` is an optional peer of OpenCode, so install it next to the runner at the version OpenCode's `@opencode/core` declares. Claude Agent publishes its models after probing Claude Code, so `run` waits up to two minutes for the requested model before starting the session.
+
 ## Subagent output
 
 ```sh
@@ -97,9 +111,9 @@ Copy a workflow to get started:
 - [Published package check](https://github.com/dbpolito/opencode-ci/blob/main/.github/workflows/opencode-smoke.yml): asks `opencode-ci@latest` to say hi daily or on manual dispatch.
 - [CI checks](https://github.com/dbpolito/opencode-ci/blob/main/.github/workflows/ci.yml): tests, typecheck, Node smoke test, and package validation.
 
-For another repository, replace `node dist/cli.js` with `npx --yes opencode-ci@latest`. The [setup guide](docs/github-actions.md) covers OAuth secrets, API keys, token rotation, and self-hosted runners.
+For another repository, replace `node dist/cli.js` with `npx --yes opencode-ci@latest` and update the review workflow's repository guard. The [setup guide](docs/github-actions.md) covers OAuth secrets, API keys, token rotation, and self-hosted runners.
 
-Only expose credentials to trusted code and PR authors. The review example excludes forks and outside collaborators.
+Only expose credentials to trusted code and PR authors. The review job runs only on this repository and excludes PRs from forks and outside collaborators.
 
 ## Running unattended
 
