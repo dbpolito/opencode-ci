@@ -8,12 +8,13 @@ import { text } from "node:stream/consumers"
 import { addAbortSignal } from "node:stream"
 import { format } from "node:util"
 import packageJSON from "../package.json" with { type: "json" }
-import { getAuth, loadAuth, loadAuthIfExists, openAuthReader, parseAuth, saveAuth, setAuth, type Auth } from "./auth"
+import { getAuth, loadAuth, loadAuthIfExists, openAuthReader, parseAuth, saveAuth, seedAuth, type Auth } from "./auth"
 import { run } from "./run"
 import { noninteractive } from "./noninteractive"
 import { createOutput } from "./mask"
 import { listModels } from "./models"
 import { renderLog } from "./log"
+import { waitForPlugins } from "./startup"
 
 let currentAuth: (() => Auth) | undefined
 const mask = createOutput(process.env, process.stdout, process.stderr, () => currentAuth?.())
@@ -97,19 +98,24 @@ async function executeWithHost(
         ...(options.skipProjectConfig ? { config: { project: false } } : {}),
       })
       let authReader: ReturnType<typeof openAuthReader> | undefined
+      let seeded = false
       try {
         if (auth) {
-          setAuth(db, auth)
-          authReader = openAuthReader(db, Object.keys(auth))
-          currentAuth = authReader.read
+          const reader = openAuthReader(db, Object.keys(auth))
+          authReader = reader
+          // Saving a credential can start provider discovery and refresh, even during seeding.
+          currentAuth = () => reader.read(!seeded)
+          await seedAuth(opencode.credential, auth, controller.signal)
+          seeded = true
         }
         controller.signal.throwIfAborted()
+        await waitForPlugins(opencode, directory, controller.signal)
         await task(opencode, directory, controller.signal, deadline)
       } finally {
         try {
           try { await opencode.close() } finally {
             // Preserve rotated tokens even if the task or host shutdown failed.
-            if (authReader) {
+            if (authReader && seeded) {
               const refreshed = authReader.read()
               mask.auth(refreshed)
               if (authOutput) await saveAuth(authOutput, refreshed)

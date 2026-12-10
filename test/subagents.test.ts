@@ -87,8 +87,8 @@ test("matches child IDs when descriptions are identical", async () => {
     output.push(text)
     if (text.includes("Same task ✓")) release.resolve()
   } }, ["Same task", "Same task"])
-  const wait = f.client.session.wait.getMockImplementation()!
-  f.client.session.wait.mockImplementation(async (params, request) => {
+  const wait = f.client.experimental.session.wait.getMockImplementation()!
+  f.client.experimental.session.wait.mockImplementation(async (params, request) => {
     if (params.sessionID === "child_1") await release.promise
     return wait(params, request)
   })

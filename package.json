@@ -1,6 +1,6 @@
 {
   "name": "opencode-ci",
-  "version": "0.1.22",
+  "version": "0.1.23",
   "description": "OpenCode V2 CI runner with subagent output and command/skill support",
   "license": "MIT",
   "type": "module",
@@ -29,7 +29,7 @@
     "typecheck": "bunx tsc --noEmit"
   },
   "dependencies": {
-    "@opencode/sdk": "^2.2.6",
+    "@opencode/sdk": "^2.5.1",
     "commander": "15.0.0"
   },
   "devDependencies": {

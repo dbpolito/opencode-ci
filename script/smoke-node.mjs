@@ -3,10 +3,11 @@ import { spawn, spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { DatabaseSync } from "node:sqlite"
 import { OpenCode } from "@opencode/sdk"
 import packageJSON from "../package.json" with { type: "json" }
 import { noninteractive } from "../src/noninteractive.ts"
+import { waitForPlugins } from "../src/startup.ts"
+import { seedAuth } from "../src/auth.ts"
 
 // Keep stdin open: the CLI's own timeout must cancel the read before SDK startup.
 const stdinTimeout = await new Promise((resolve, reject) => {
@@ -62,18 +63,20 @@ const invalid = spawnSync(process.execPath, ["dist/cli.js", "run", "--model", "i
 assert.equal(invalid.status, 1, invalid.error?.message ?? invalid.stderr)
 assert.match(invalid.stderr, /Invalid model reference/)
 
-const unavailable = spawnSync(process.execPath, ["dist/cli.js", "run", "--model", "missing/test", "--timeout", "15", "Hello"], {
-  encoding: "utf8", timeout: 30_000,
+const unavailable = spawnSync(process.execPath, ["dist/cli.js", "run", "--skip-project-config", "--model", "missing/test", "--timeout", "3", "Hello"], {
+  encoding: "utf8", timeout: 20_000,
 })
-assert.equal(unavailable.status, 1, unavailable.error?.message ?? unavailable.stderr)
-assert.match(unavailable.stderr, /Model unavailable: missing\/test/)
+assert.equal(unavailable.status, 124, unavailable.error?.message ?? unavailable.stderr)
+assert.match(unavailable.stderr, /Waiting for model missing\/test/)
+assert.match(unavailable.stderr, /Timed out after 3s/)
 
 const catalog = spawnSync(process.execPath, ["--input-type=module", "-e", `
   import assert from 'node:assert/strict';
   import { OpenCode } from '@opencode/sdk';
+  import { waitForPlugins } from ${JSON.stringify(new URL("../src/startup.ts", import.meta.url).href)};
   const host = await OpenCode.create({ database: { path: ':memory:' }, config: { project: false } });
   try {
-    await host.integration.list();
+    await waitForPlugins(host, process.cwd());
     const models = await host.model.list();
     assert.ok(models.data.some(model => model.providerID === 'openai' && model.id === 'gpt-6.1-sol'), 'SDK catalog must support the configured review model');
   } finally { await host.close(); }
@@ -85,17 +88,18 @@ try {
   const oauthCatalog = spawnSync(process.execPath, ["--input-type=module", "-e", `
     import assert from 'node:assert/strict';
     import { OpenCode } from '@opencode/sdk';
-    import { setAuth } from ${JSON.stringify(new URL("../src/auth.ts", import.meta.url).href)};
+    import { seedAuth } from ${JSON.stringify(new URL("../src/auth.ts", import.meta.url).href)};
+    import { waitForPlugins } from ${JSON.stringify(new URL("../src/startup.ts", import.meta.url).href)};
     const path = ${JSON.stringify(join(temp, "oauth-catalog.db"))};
     const host = await OpenCode.create({ database: { path }, config: { project: false } });
     try {
       // No model cache or metadata: a fresh CI database must use the OAuth
       // fallback catalog. Fake unexpired tokens avoid any refresh request.
-      setAuth(path, { openai: {
+      await seedAuth(host.credential, { openai: {
         type: 'oauth', methodID: 'chatgpt-token-sharing', access: 'smoke-test-token',
         refresh: '', expires: Date.now() + 3600000,
       } });
-      await host.integration.list();
+      await waitForPlugins(host, process.cwd());
       const models = await host.model.list();
       assert.ok(models.data.some(model => model.providerID === 'openai' && model.id === 'gpt-6.1-sol'), 'ChatGPT token-sharing fallback must support the review model without a cached inventory');
     } finally { await host.close(); }
@@ -161,7 +165,7 @@ try {
   try {
     const session = await host.session.create({ location: { directory: temp } })
     const child = await host.session.create({ parentID: session.id })
-    await host.integration.list({ location: child.location })
+    await waitForPlugins(host, child.location.directory)
     assert.ok(tools.includes("shell"), "SDK tools were not activated")
     assert.ok(!tools.includes("question"), "question must not be registered, including for child sessions")
 
@@ -171,7 +175,7 @@ try {
       Object.assign(process.env, variables)
       const script = `require('node:fs').writeFileSync('environment.json', JSON.stringify(Object.fromEntries(${JSON.stringify(Object.keys(variables))}.map(key => [key, process.env[key]]))))`
       await host.session.shell({ sessionID: session.id, command: `${JSON.stringify(process.execPath)} -e ${JSON.stringify(script)}` })
-      await host.session.wait({ sessionID: session.id }, { signal: AbortSignal.timeout(15_000) })
+      await host.experimental.session.wait({ sessionID: session.id }, { signal: AbortSignal.timeout(15_000) })
       assert.deepEqual(JSON.parse(readFileSync(join(temp, "environment.json"), "utf8")), variables)
     } finally {
       for (const [key, value] of Object.entries(previous)) {
@@ -179,6 +183,7 @@ try {
         else process.env[key] = value
       }
     }
+    await seedAuth(host.credential, auth)
   } finally { await host.close() }
   for (const provider of [undefined, "exa", false]) {
     const directory = join(temp, `websearch-${String(provider)}`)
@@ -188,6 +193,7 @@ try {
       import assert from 'node:assert/strict';
       import { OpenCode } from ${JSON.stringify(import.meta.resolve("@opencode/sdk"))};
       import { noninteractive } from ${JSON.stringify(new URL("../src/noninteractive.ts", import.meta.url).href)};
+      import { waitForPlugins } from ${JSON.stringify(new URL("../src/startup.ts", import.meta.url).href)};
       const host = await OpenCode.create({
         config: { project: false, content: ${JSON.stringify(JSON.stringify(configuration))} },
         database: { path: ${JSON.stringify(join(directory, "opencode.db"))} },
@@ -202,8 +208,7 @@ try {
         }],
       });
       try {
-        await host.integration.list();
-        await host.websearch.providers();
+        await waitForPlugins(host, process.cwd());
         ${provider === false ? `await assert.rejects(host.websearch.query({ query: 'smoke' }), /disabled/i);` : `const result = await host.websearch.query({ query: 'smoke' });
         ${provider === undefined ? `assert.ok(['exa', 'firecrawl', 'parallel', 'tavily', 'tinyfish'].includes(result.data.providerID));` : `assert.equal(result.data.providerID, ${JSON.stringify(provider)});`}`}
       } finally { await host.close(); }
@@ -211,13 +216,6 @@ try {
     const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], { cwd: directory, encoding: "utf8", timeout: 60_000 })
     assert.equal(result.status, 0, result.error?.message ?? result.stderr)
   }
-  const db = new DatabaseSync(dbPath)
-  try {
-    const insert = db.prepare(`INSERT INTO credential (id, integration_id, label, value, active, time_created, time_updated)
-      VALUES (?, ?, ?, ?, 1, ?, ?)`)
-    insert.run("cred_test_openai", "openai", "OAuth", JSON.stringify(auth.openai), Date.now(), Date.now())
-    insert.run("cred_test_anthropic", "anthropic", "Key", JSON.stringify(auth.anthropic), Date.now(), Date.now())
-  } finally { db.close() }
   const exported = join(temp, "export.json")
   const result = spawnSync(process.execPath, ["dist/cli.js", "auth", "export", "--db", dbPath, "--integration", "openai", "--integration", "anthropic", "--output", exported], { encoding: "utf8" })
   assert.equal(result.status, 0, result.error?.message ?? result.stderr)
@@ -245,7 +243,7 @@ try {
       ...(skip ? { config: { project: false } } : {}),
     })
     try {
-      await host.integration.list({ location: { directory: project } }, { signal: AbortSignal.timeout(15_000) })
+      await waitForPlugins(host, project, AbortSignal.timeout(15_000))
       assert.equal(existsSync(marker), !skip, "project plugin discovery must follow config.project")
     } finally { await host.close() }
   }

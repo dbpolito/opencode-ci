@@ -1,9 +1,10 @@
 import type { OpenCode } from "@opencode/sdk"
+import { setTimeout as delay } from "node:timers/promises"
 import { preparePrompt } from "./prepare"
 import { renderTool } from "./render-tool"
 import { duration } from "./log"
 
-type Client = Pick<OpenCode.Interface, "session" | "message" | "event" | "skill" | "permission" | "model" | "form">
+type Client = Pick<OpenCode.Interface, "session" | "experimental" | "message" | "event" | "skill" | "permission" | "model" | "form">
 
 export type RunOptions = {
   directory: string
@@ -22,6 +23,8 @@ export type RunOptions = {
   progressInterval?: number
   deadline?: number
   debug?: boolean
+  /** Milliseconds to wait for an explicitly requested model to enter the catalog. */
+  modelWait?: number
 }
 
 /** Run one CI turn against the OpenCode service. */
@@ -189,7 +192,7 @@ export async function run(client: Client, options: RunOptions) {
       let pending = flushing.get(id)
       if (!pending) {
         pending = (async () => {
-          await client.session.wait({ sessionID: id }, { signal })
+          await client.experimental.session.wait({ sessionID: id }, { signal })
           await replay(id)
         })().finally(() => flushing.delete(id))
         flushing.set(id, pending)
@@ -343,6 +346,7 @@ export async function run(client: Client, options: RunOptions) {
         if (!result.data) throw new Error("Cannot select a variant before selecting a model")
         return { providerID: result.data.providerID, id: result.data.id, variant: options.variant }
       }) : undefined)
+    if (options.model && model) await waitForModel(client, options.directory, model, signal, options.modelWait ?? 120_000, writeStatus)
     const session = await client.session.create({
       location: { directory: options.directory },
       agent: options.agent,
@@ -389,7 +393,7 @@ export async function run(client: Client, options: RunOptions) {
       ...forms.map(cancelForm),
       ...(globals.location.directory === options.directory ? globals.data.filter((form) => form.sessionID === "global").map(cancelForm) : []),
     ])
-    await client.session.wait({ sessionID: rootID }, { signal })
+    await client.experimental.session.wait({ sessionID: rootID }, { signal })
     // The wait endpoint can settle before SSE delivers the terminal event.
     // Drain through that event before closing the stream, especially when an
     // early failure has no assistant message to recover during replay.
@@ -417,7 +421,7 @@ export async function run(client: Client, options: RunOptions) {
     }
     for (const id of pending.slice(1)) {
       checkCancelled()
-      await client.session.wait({ sessionID: id }, { signal })
+      await client.experimental.session.wait({ sessionID: id }, { signal })
     }
     for (const id of pending) {
       checkCancelled()
@@ -441,6 +445,34 @@ export async function run(client: Client, options: RunOptions) {
     await consume
     await Promise.allSettled(finishing)
     await interrupting
+  }
+}
+
+/**
+ * Some providers, such as Claude Agent, publish their catalog only after probing an
+ * external tool. Wait for the requested model so the session does not start too early.
+ */
+async function waitForModel(
+  client: Pick<Client, "model">,
+  directory: string,
+  model: { providerID: string; id: string },
+  signal: AbortSignal,
+  timeout: number,
+  writeStatus: (text: string) => void,
+) {
+  const deadline = Date.now() + timeout
+  let announced = false
+  while (true) {
+    const result = await client.model.list({ location: { directory } }, { signal })
+    if (result.data.some((item) => item.providerID === model.providerID && item.id === model.id)) return
+    // Let session creation report the unavailable model once the wait is over.
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) return
+    if (!announced) {
+      writeStatus(`[run] Waiting for model ${model.providerID}/${model.id} to become available\n`)
+      announced = true
+    }
+    await delay(Math.min(1_000, remaining), undefined, { signal })
   }
 }
 

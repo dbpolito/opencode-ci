@@ -43,7 +43,7 @@ test("progress identifies active work, remaining time, and cancellation; timer s
     yield { type: "session.tool.called", data: { ...data, input: { command: "sleep 100" } } }
     await aborted(signal)
   }
-  f.client.session.wait.mockImplementation(async (_, request) => {
+  f.client.experimental.session.wait.mockImplementation(async (_, request) => {
     await aborted(request!.signal!)
     request!.signal!.throwIfAborted()
   })

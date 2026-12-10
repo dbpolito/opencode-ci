@@ -2,22 +2,13 @@ import { randomUUID } from "node:crypto"
 import { chmod, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { isDeepStrictEqual } from "node:util"
 import { DatabaseSync } from "node:sqlite"
+import type { OpenCode } from "@opencode/sdk"
 
-type OAuth = {
-  type: "oauth"
-  methodID: string
-  access: string
-  refresh: string
-  expires: number
-  metadata?: Record<string, unknown>
-}
-type Key = {
-  type: "key"
-  key: string
-  metadata?: Record<string, unknown>
-  configuration?: Record<string, unknown>
-}
-type Credential = OAuth | Key
+type CredentialClient = OpenCode.Interface["credential"]
+type CredentialValue = Parameters<CredentialClient["create"]>[0]["value"]
+type SDKKey = Extract<CredentialValue, { type: "key" }>
+type Key = SDKKey & { configuration?: SDKKey["metadata"] }
+type Credential = Exclude<CredentialValue, { type: "key" }> | Key
 export type Auth = Record<string, Credential>
 
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value)
@@ -44,7 +35,7 @@ export function parseAuth(source: string): Auth {
         typeof value.refresh !== "string" || typeof value.expires !== "number" ||
         !Number.isSafeInteger(value.expires) || value.expires < 0)
         throw new Error(`Invalid OAuth credential for ${integrationID} (methodID, access, refresh and expires are required)`)
-      return [integrationID, value as OAuth]
+      return [integrationID, value as Credential]
     }
     if (value.type === "key") {
       if (Object.keys(value).some((field) => !["type", "key", "metadata", "configuration"].includes(field)) ||
@@ -52,34 +43,27 @@ export function parseAuth(source: string): Auth {
         throw new Error(`Invalid key credential for ${integrationID}`)
       return [integrationID, value as Key]
     }
+    if (value.type === "external") {
+      if (Object.keys(value).some((field) => !["type", "methodID", "metadata"].includes(field)) ||
+        typeof value.methodID !== "string" || !value.methodID)
+        throw new Error(`Invalid external credential for ${integrationID} (methodID is required)`)
+      return [integrationID, value as Credential]
+    }
     throw new Error(`Unsupported credential type for ${integrationID}`)
   }))
 }
 
-function database(path: string, callback: (db: DatabaseSync) => void) {
-  const db = new DatabaseSync(path)
-  try { callback(db) } finally { db.close() }
+export async function seedAuth(client: CredentialClient, auth: Auth, signal?: AbortSignal) {
+  for (const [integrationID, value] of Object.entries(auth)) {
+    await client.create({ integrationID, label: integrationID, value: currentCredential(value), activate: true }, { signal })
+  }
 }
 
-/** Only use with a private, freshly initialized SDK database. */
-export function setAuth(path: string, auth: Auth) {
-  database(path, (db) => {
-    const insert = db.prepare(`INSERT INTO credential (id, integration_id, label, value, active, time_created, time_updated)
-      VALUES (?, ?, ?, ?, 1, ?, ?)`)
-    const remove = db.prepare("DELETE FROM credential WHERE integration_id = ?")
-    db.exec("BEGIN")
-    try {
-      for (const [integrationID, value] of Object.entries(auth)) {
-        remove.run(integrationID)
-        const now = Date.now()
-        insert.run(`cred_opencode_ci_${randomUUID().replaceAll("-", "")}`, integrationID, integrationID, JSON.stringify(value), now, now)
-      }
-      db.exec("COMMIT")
-    } catch (error) {
-      db.exec("ROLLBACK")
-      throw error
-    }
-  })
+function currentCredential(value: Credential): CredentialValue {
+  if (value.type !== "key" || value.configuration === undefined) return value
+  const { configuration, ...key } = value
+  // OpenCode now keeps setup-form answers in metadata. Legacy answers take precedence.
+  return { ...key, metadata: { ...key.metadata, ...configuration } }
 }
 
 export function getAuth(path: string, integrations: ReadonlyArray<string>): Auth {
@@ -94,13 +78,17 @@ export function openAuthReader(path: string, integrations: ReadonlyArray<string>
     // Match OpenCode's preferred connection: active first, then newest.
     const query = db.prepare("SELECT value FROM credential WHERE integration_id = ? ORDER BY active DESC, time_created DESC, id DESC LIMIT 1")
     return {
-      read(): Auth {
+      read(allowMissing = false): Auth {
         const result: Auth = Object.create(null)
         for (const integrationID of integrations) {
           const row = query.get(integrationID) as { value: string } | undefined
-          if (!row) throw new Error(`Credential missing after run: ${integrationID}`)
+          if (!row) {
+            if (allowMissing) continue
+            throw new Error(`Credential missing after run: ${integrationID}`)
+          }
           Object.defineProperty(result, integrationID, { value: JSON.parse(row.value), enumerable: true, configurable: true, writable: true })
         }
+        if (allowMissing && !Object.keys(result).length) return result
         return parseAuth(JSON.stringify(result))
       },
       close() { db.close() },
@@ -114,7 +102,8 @@ export function openAuthReader(path: string, integrations: ReadonlyArray<string>
 /** Write a new secret file atomically with owner-only permissions. */
 export async function saveAuth(path: string, auth: Auth) {
   const current = await loadAuthIfExists(path)
-  if (current && isDeepStrictEqual(current, auth)) {
+  if (current && Object.keys(current).length === Object.keys(auth).length &&
+    Object.entries(current).every(([id, value]) => auth[id] && isDeepStrictEqual(currentCredential(value), currentCredential(auth[id])))) {
     await chmod(path, 0o600)
     return
   }
