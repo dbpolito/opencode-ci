@@ -91,7 +91,7 @@ npx opencode-ci run '/review the changed tests'
 Require installed skills with repeatable `--skill` flags:
 
 ```sh
-npx skills add dbpolito/skills --skill review-pr -g -a opencode -y
+npx skills add dbpolito/skills --skill review-pr review -g -a opencode -y
 npx opencode-ci run --auto --skill=review-pr 'Review and publish findings for PR #123 in owner/repo'
 npx opencode-ci run --skill=review-pr --skill=security 'Review this PR'
 ```
@@ -100,7 +100,9 @@ Missing required skills fail the run. `--skill` cannot be combined with a `/comm
 
 Use `--skill` in CI: `@review-pr` and `@skill:review-pr` mentions can be left as plain text when the skill catalog isn't ready. See [issue #51680](https://github.com/anomalyco/opencode/issues/51680) and [PR #50430](https://github.com/anomalyco/opencode/pull/50430).
 
-The [review-pr skill](https://github.com/dbpolito/skills/tree/main/skills/review-pr) requires `git`, authenticated `gh`, `jq`, the PR head checked out, and enough history to compare the PR's base and head commits. Publishing requires PR review permissions. To let the bot approve PRs, enable that option in the repository's Actions settings.
+The [review-pr skill](https://github.com/dbpolito/skills/tree/main/skills/review-pr) loads [review](https://github.com/dbpolito/skills/tree/main/skills/review) to investigate changes. Install both and pass `--skill=review-pr` to start the review.
+
+PR reviews require `git`, authenticated `gh`, `jq`, the PR head checked out, and enough history to compare the PR's base and head commits. Publishing requires PR review permissions. To let the bot approve PRs, enable that option in the repository's Actions settings.
 
 ## GitHub Actions
 

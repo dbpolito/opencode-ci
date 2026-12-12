@@ -7,7 +7,7 @@ Start with the workflows in this repository:
 - [Published package check](https://github.com/dbpolito/opencode-ci/blob/main/.github/workflows/opencode-smoke.yml): asks `opencode-ci@latest` to say hi daily or on manual dispatch, without building the checkout.
 - [CI checks](https://github.com/dbpolito/opencode-ci/blob/main/.github/workflows/ci.yml): tests, typecheck, Node smoke test, and package validation.
 
-For another repository, update the `github.repository` guard to name that repository, replace `node dist/cli.js` with `npx --yes opencode-ci@latest`, and remove the Bun install/build steps. Keep the skill installation, same-repository head check, and member checks.
+For another repository, update the `github.repository` guard to name that repository, replace `node dist/cli.js` with `npx --yes opencode-ci@latest`, and remove the Bun install/build steps. Keep the step that installs both `review-pr` and `review`, the same-repository head check, and the member checks.
 
 ## OAuth
 

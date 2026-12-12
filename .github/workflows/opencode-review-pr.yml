@@ -42,8 +42,8 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run build
 
-      - name: Install review skill
-        run: npx --yes skills add dbpolito/skills --skill review-pr -g -a opencode -y
+      - name: Install review skills
+        run: npx --yes skills add dbpolito/skills --skill review-pr review -g -a opencode -y
 
       - name: Load auth credentials
         id: auth
