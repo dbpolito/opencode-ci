@@ -32,6 +32,7 @@ assert.match(runHelp.stdout, /--auth-output/)
 assert.match(runHelp.stdout, /--skip-project-config/)
 assert.match(runHelp.stdout, /--progress-interval/)
 assert.match(runHelp.stdout, /--debug/)
+assert.match(runHelp.stdout, /--format/)
 const modelsHelp = spawnSync(process.execPath, ["dist/cli.js", "models", "--help"], { encoding: "utf8" })
 assert.equal(modelsHelp.status, 0, modelsHelp.stderr)
 assert.match(modelsHelp.stdout, /--json/)
@@ -111,6 +112,18 @@ try {
     refresh: "", expires: Date.now() + 3600000,
   } }
   const modelsOutput = join(temp, "models-auth.json")
+  const imported = join(temp, "imported.json")
+  const native = spawnSync(process.execPath, ["dist/cli.js", "auth", "import", "--integration", "openai", "--output", imported], {
+    encoding: "utf8", input: JSON.stringify([
+      { id: "old", integrationID: "openai", label: "old", active: false, value: { type: "key", key: "inactive-secret" } },
+      { id: "current", integrationID: "openai", label: "current", active: true, value: modelsAuth.openai },
+      { id: "other", integrationID: "anthropic", label: "other", active: true, value: { type: "key", key: "other-secret" } },
+    ]),
+  })
+  assert.equal(native.status, 0, native.stderr)
+  assert.doesNotMatch(native.stdout + native.stderr, /inactive-secret|other-secret|smoke-cli-token/)
+  assert.deepEqual(JSON.parse(readFileSync(imported, "utf8")), modelsAuth)
+  assert.equal(statSync(imported).mode & 0o777, 0o600)
   const models = spawnSync(process.execPath, ["dist/cli.js", "models", "openai", "--json", "--directory", temp,
     "--skip-project-config", "--auth-env", "TEST_MODELS_AUTH", "--auth-output", modelsOutput], {
     encoding: "utf8", timeout: 30_000, env: { ...process.env, TEST_MODELS_AUTH: JSON.stringify(modelsAuth) },
@@ -144,11 +157,12 @@ try {
     anthropic: { type: "key", key: "test-key" },
   }
   const output = join(temp, "refreshed.json")
-  const failed = spawnSync(process.execPath, ["dist/cli.js", "run", "--auth-env", "TEST_AUTH", "--auth-output", output, "--model", "test-access:test-refresh:test-key:test-account", "Hello"], {
+  const failed = spawnSync(process.execPath, ["dist/cli.js", "run", "--format", "json", "--auth-env", "TEST_AUTH", "--auth-output", output, "--model", "test-access:test-refresh:test-key:test-account", "Hello"], {
     encoding: "utf8", timeout: 60_000, env: { ...process.env, TEST_AUTH: JSON.stringify(auth), GITHUB_ACTIONS: "false" },
   })
   assert.equal(failed.status, 1, failed.error?.message ?? failed.stderr)
   assert.match(failed.stderr, /Invalid model reference/)
+  assert.equal(JSON.parse(failed.stdout).type, "error")
   assert.match(failed.stderr, /\[REDACTED\]:\[REDACTED\]:\[REDACTED\]:\[REDACTED\]/)
   for (const value of [auth.openai.access, auth.openai.refresh, auth.anthropic.key, auth.openai.metadata.accountID]) {
     assert.ok(!(failed.stdout + failed.stderr).includes(value))
@@ -232,10 +246,38 @@ try {
       writeFileSync(${JSON.stringify(marker)}, "loaded");
       await ctx.command.transform(editor => editor.add({ name: "noop", execute: async () => {} }));
     } }`)
-  const noop = spawnSync(process.execPath, ["dist/cli.js", "run", "--directory", project, "--timeout", "15", "/noop"], {
-    encoding: "utf8", timeout: 30_000,
+  const nativeInput = [
+    { id: "inactive", integrationID: "openai", label: "other", active: false, value: { type: "key", key: "inactive-secret" } },
+    { id: "selected", integrationID: "openai", label: "CI", active: true, value: modelsAuth.openai },
+  ]
+  const nativeOutput = join(temp, "native-output.json")
+  // Keep stdin open and silent: an explicit prompt should proceed after one second.
+  const noop = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["dist/cli.js", "run", "--directory", project, "--timeout", "15",
+      "--format", "json", "--auth-env", "NATIVE_INPUT", "--auth-output", nativeOutput, "/noop"], {
+      env: { ...process.env, NATIVE_INPUT: JSON.stringify(nativeInput) }, timeout: 30_000,
+    })
+    let stdout = "", stderr = ""
+    child.stdout.setEncoding("utf8").on("data", text => { stdout += text })
+    child.stderr.setEncoding("utf8").on("data", text => { stderr += text })
+    child.on("error", reject)
+    child.on("close", status => resolve({ status, stdout, stderr }))
   })
   assert.equal(noop.status, 0, noop.error?.message ?? noop.stderr)
+  assert.equal(JSON.parse(noop.stdout).type, "usage")
+  assert.doesNotMatch(noop.stdout + noop.stderr, /inactive-secret|smoke-cli-token/)
+  assert.deepEqual(JSON.parse(readFileSync(nativeOutput, "utf8")), nativeInput)
+  // With no argument, delayed stdin is the prompt, even beyond the one-second grace.
+  const piped = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["dist/cli.js", "run", "--directory", project, "--timeout", "15",
+      "--auth-file", nativeOutput], { timeout: 30_000 })
+    let stderr = ""
+    child.stderr.setEncoding("utf8").on("data", text => { stderr += text })
+    const send = setTimeout(() => child.stdin.end("/noop\n"), 1500)
+    child.on("error", reject)
+    child.on("close", status => { clearTimeout(send); resolve({ status, stderr }) })
+  })
+  assert.equal(piped.status, 0, piped.stderr)
   for (const skip of [false, true]) {
     rmSync(marker, { force: true })
     const host = await OpenCode.create({

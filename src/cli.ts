@@ -6,9 +6,10 @@ import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { text } from "node:stream/consumers"
 import { addAbortSignal } from "node:stream"
+import { once } from "node:events"
 import { format } from "node:util"
 import packageJSON from "../package.json" with { type: "json" }
-import { getAuth, loadAuth, loadAuthIfExists, openAuthReader, parseAuth, saveAuth, seedAuth, type Auth } from "./auth"
+import { getAuth, importAuth, loadDocument, openAuthReader, parseDocument, saveAuth, seedAuth, type Auth } from "./auth"
 import { run } from "./run"
 import { noninteractive } from "./noninteractive"
 import { createOutput } from "./mask"
@@ -38,6 +39,7 @@ type HostFlags = {
 }
 
 type RunFlags = HostFlags & {
+  format: "default" | "json"
   model?: string
   variant?: string
   agent?: string
@@ -84,7 +86,9 @@ async function executeWithHost(
     await prepare?.(controller.signal)
     controller.signal.throwIfAborted()
     const implicitAuth = !options.authFile && !options.authEnv
-    const auth = options.authFile ? await loadAuth(options.authFile) : options.authEnv ? parseAuth(process.env[options.authEnv] ?? "") : await loadAuthIfExists(defaultAuthFile)
+    const document = options.authEnv ? parseDocument(process.env[options.authEnv] ?? "") : await loadDocument(options.authFile ?? defaultAuthFile, implicitAuth)
+    const auth = document?.auth
+    for (const entry of document?.entries ?? []) mask.auth({ credential: entry.value })
     if (auth) mask.auth(auth)
     if (options.authOutput && !auth) throw new Error("--auth-output requires an auth file or --auth-env")
     const authOutput = options.authOutput ?? (implicitAuth && auth ? defaultAuthFile : undefined)
@@ -118,7 +122,10 @@ async function executeWithHost(
             if (authReader && seeded) {
               const refreshed = authReader.read()
               mask.auth(refreshed)
-              if (authOutput) await saveAuth(authOutput, refreshed)
+              if (authOutput) {
+                const inPlace = !options.authEnv && resolve(authOutput) === resolve(options.authFile ?? defaultAuthFile)
+                await saveAuth(authOutput, refreshed, document, inPlace)
+              }
             }
           }
         } finally {
@@ -137,22 +144,50 @@ async function executeWithHost(
   }
 }
 
+async function readPromptInput(argument: string, signal: AbortSignal) {
+  if (process.stdin.isTTY) return ""
+  if (argument.trim() && !process.stdin.readableLength && !process.stdin.readableEnded) {
+    // A spawned CLI can inherit a silent pipe. Once any bytes arrive, read to EOF.
+    const grace = AbortSignal.timeout(1000)
+    try {
+      await once(process.stdin, "readable", { signal: AbortSignal.any([signal, grace]) })
+    } catch (error) {
+      signal.throwIfAborted()
+      if (!grace.aborted) throw error
+      process.stdin.destroy()
+      return ""
+    }
+  }
+  return (await text(addAbortSignal(signal, process.stdin))).trim()
+}
+
 async function executeRun(words: string[], options: RunFlags) {
   let prompt = ""
+  let errorReported = false
   const progressInterval = Number(options.progressInterval)
   if (!Number.isFinite(progressInterval) || progressInterval < 0 || progressInterval * 1000 > 2_147_483_647)
     throw new Error("--progress-interval must be nonnegative seconds, at most 2147483.647")
   await executeWithHost(options, async (client, directory, signal, deadline) => {
     const files = options.file.map((file) => resolve(directory, file))
     await run(client, {
+      format: options.format, writeJson(event) {
+        if (event.type === "error") errorReported = true
+        mask.writeJson(event)
+      },
       directory, model: options.model, variant: options.variant, agent: options.agent, skills: options.skill, files,
       title: options.title, thinking: options.thinking, auto: options.auto, prompt, signal, write, writeStatus,
       progressInterval: progressInterval * 1000, deadline, debug: options.debug,
     })
   }, async (signal) => {
-    const piped = process.stdin.isTTY ? "" : (await text(addAbortSignal(signal, process.stdin))).trim()
-    prompt = [words.join(" "), piped].filter(Boolean).join("\n")
+    const argument = words.join(" ")
+    const piped = await readPromptInput(argument, signal)
+    prompt = [argument, piped].filter(Boolean).join("\n")
     if (!prompt.trim()) throw new Error("Provide a prompt or pipe one through stdin")
+  }).catch((error: unknown) => {
+    if (options.format === "json" && !errorReported)
+      mask.writeJson({ type: "error", timestamp: Date.now(), sessionID: "", parentID: null,
+        error: { message: error instanceof Error ? error.message : String(error) } })
+    throw error
   })
 }
 
@@ -166,6 +201,7 @@ const program = new Command()
 const command = program.command("run")
   .description("Run a prompt (or pipe one through stdin)")
   .argument("[prompt...]", "prompt text")
+  .addOption(new Option("--format <format>", "output format").choices(["default", "json"]).default("default"))
   .option("--directory <path>", "project directory (default: current directory)")
   .option("-m, --model <provider/model#variant>", "model and optional variant")
   .option("--variant <name>", "model variant")
@@ -204,9 +240,26 @@ program.command("models")
     })
   })
 
-program.command("auth")
-  .description("Manage auth JSON for CI")
-  .command("export")
+const authCommand = program.command("auth").description("Manage auth JSON for CI")
+
+async function writeCredentials(auth: Auth, path?: string) {
+  const output = path ? resolve(path) : join(homedir(), "opencode-ci.auth.json")
+  mask.auth(auth)
+  await saveAuth(output, auth)
+  write(`Saved credentials for ${Object.keys(auth).join(", ")} to ${output}\n`)
+}
+
+authCommand.command("import")
+  .description("Read a native OpenCode auth export from stdin and save active credentials for CI")
+  .option("--integration <id>", "integration to import (repeatable)", collect, [])
+  .option("--output <path>", "destination JSON file (default: ~/opencode-ci.auth.json, mode 0600)")
+  .action(async (options: { integration: string[]; output?: string }) => {
+    if (!options.integration.length) throw new Error("--integration is required")
+    if (process.stdin.isTTY) throw new Error("Pipe the output of opencode auth export to stdin")
+    await writeCredentials(importAuth(await text(process.stdin), options.integration), options.output)
+  })
+
+authCommand.command("export")
   .description("Export saved credentials from a local OpenCode database")
   .requiredOption("--db <path>", "OpenCode V2 database path")
   .option("--integration <id>", "integration to export (repeatable)", collect, [])
@@ -215,11 +268,7 @@ program.command("auth")
     if (!options.integration.length) throw new Error("--integration is required")
     const db = resolve(options.db)
     if (!(await stat(db)).isFile()) throw new Error(`Not a database file: ${db}`)
-    const output = options.output ? resolve(options.output) : join(homedir(), "opencode-ci.auth.json")
-    const auth = getAuth(db, options.integration)
-    mask.auth(auth)
-    await saveAuth(output, auth)
-    write(`Saved credentials for ${options.integration.join(", ")} to ${output}\n`)
+    await writeCredentials(getAuth(db, options.integration), options.output)
   })
 
 try {

@@ -1,5 +1,6 @@
 import { mock } from "bun:test"
 import { run, type RunOptions } from "../src/run"
+import type { Job } from "../src/jobs"
 
 export function deferred() {
   const { promise, resolve } = Promise.withResolvers<void>()
@@ -56,6 +57,8 @@ export function fixture(options: Partial<RunOptions> = {}) {
       },
     },
     session: {
+      active: mock(async (): Promise<Record<string, unknown>> => ({})),
+      inbox: { list: mock(async ({ sessionID }: { sessionID: string }): Promise<unknown[]> => []) },
       create: mock(async (value: unknown) => ({ id: "root" })),
       command: mock(async (value: unknown) => { prompted.resolve() }),
       prompt: mock(async (value: unknown) => { prompted.resolve() }),
@@ -70,6 +73,10 @@ export function fixture(options: Partial<RunOptions> = {}) {
       },
     },
     experimental: {
+      job: {
+        list: mock(async (input: unknown): Promise<Job[]> => []),
+        cancel: mock(async (input: unknown) => {}),
+      },
       session: {
         wait: mock(async ({ sessionID }: { sessionID: string }, request?: { signal?: AbortSignal }) => {
           if (sessionID === "root") await (request?.signal ? Promise.race([eventsDone.promise, aborted(request.signal)]) : eventsDone.promise)

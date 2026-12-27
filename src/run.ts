@@ -3,10 +3,14 @@ import { setTimeout as delay } from "node:timers/promises"
 import { preparePrompt } from "./prepare"
 import { renderTool } from "./render-tool"
 import { duration } from "./log"
+import { waitForJobs, stopJobs, type Job } from "./jobs"
+import { transcript } from "./transcript"
 
 type Client = Pick<OpenCode.Interface, "session" | "experimental" | "message" | "event" | "skill" | "permission" | "model" | "form">
 
 export type RunOptions = {
+  format?: "default" | "json"
+  writeJson?: (event: Record<string, unknown>) => void
   directory: string
   prompt: string
   agent?: string
@@ -30,13 +34,19 @@ export type RunOptions = {
 /** Run one CI turn against the OpenCode service. */
 export async function run(client: Client, options: RunOptions) {
   const write = options.write ?? ((text: string) => process.stdout.write(text))
-  const writeStatus = options.writeStatus ?? options.write ?? ((text: string) => process.stderr.write(text))
+  const json = options.format === "json"
+  const writeStatus = options.writeStatus ?? (json ? undefined : options.write) ?? ((text: string) => process.stderr.write(text))
   const controller = new AbortController()
   const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal
   const events = client.event.subscribe({ signal })[Symbol.asyncIterator]()
   let consume = Promise.resolve()
 
   const sessions = new Map<string, { label: string; parentID?: string }>()
+  const out = transcript(sessions, json ? options.writeJson ?? (event => write(JSON.stringify(event) + "\n")) : undefined, writeStatus)
+  const registerJob = (job: Job) => {
+    if (job.kind === "subagent" && !sessions.has(job.childSessionID))
+      sessions.set(job.childSessionID, { label: job.description, parentID: job.sessionID })
+  }
   const printed = new Map<string, string>()
   const headings = new Set<string>()
   const attachedSkills = new Map<string, string[]>()
@@ -49,7 +59,10 @@ export async function run(client: Client, options: RunOptions) {
   let lastEvent = "connecting"
   let completed = false
   let progress: ReturnType<typeof setInterval> | undefined
-  let failure: Error | undefined
+  let failure: { sessionID: string; error: Error } | undefined
+  const fail = (sessionID: string, error: unknown) => {
+    failure ??= { sessionID, error: error instanceof Error ? error : new Error(String(error)) }
+  }
   let rootID: string | undefined
   const terminal = Promise.withResolvers<void>()
   let interrupting: Promise<unknown> | undefined
@@ -62,24 +75,16 @@ export async function run(client: Client, options: RunOptions) {
   options.signal?.addEventListener("abort", stop, { once: true })
   const checkCancelled = () => signal.throwIfAborted()
 
-  const print = (sessionID: string, messageID: string, ordinal: number, text: string) => {
-    const key = `${messageID}:text:${ordinal}`
+  const print = (sessionID: string, messageID: string, ordinal: number, text: string, type: "text" | "reasoning" = "text") => {
+    if (type === "reasoning" && !options.thinking) return
+    const key = `${messageID}:${type}:${ordinal}`
     const previous = printed.get(key) ?? ""
     if (previous === text) return
     const delta = text.startsWith(previous) ? text.slice(previous.length) : text
     printed.set(key, text)
+    if (json) return out.emit(type, sessionID, { part: { type, id: key, sessionID, messageID, text: delta } })
     if (!delta.trim()) return
-    textLine(sessionID, delta.trim())
-  }
-
-  const reasoning = (sessionID: string, messageID: string, ordinal: number, text: string) => {
-    if (!options.thinking) return
-    const key = `${messageID}:reasoning:${ordinal}`
-    const previous = printed.get(key) ?? ""
-    if (previous === text) return
-    const delta = text.startsWith(previous) ? text.slice(previous.length) : text
-    printed.set(key, text)
-    if (!delta.trim()) return
+    if (type === "text") return textLine(sessionID, delta.trim())
     const thought = `Thinking: ${delta.trim()}`
     textLine(sessionID, process.stdout.isTTY && color() ? `\x1b[90m\x1b[3m${thought}\x1b[0m` : thought)
   }
@@ -103,6 +108,7 @@ export async function run(client: Client, options: RunOptions) {
   const heading = (sessionID: string, messageID: string, agent: string, model: string) => {
     if (headings.has(messageID)) return
     headings.add(messageID)
+    if (json) return out.emit("step_start", sessionID, { part: { type: "step-start", id: `${messageID}:start`, sessionID, messageID, agent, model } })
     const skills = sessionID === rootID ? ` · ${attachedSkills.get(sessionID)?.join(", ") || "no skills"}` : ""
     line(sessionID, `> ${agent} · ${model}${skills}\n`)
   }
@@ -111,6 +117,12 @@ export async function run(client: Client, options: RunOptions) {
     const key = `${messageID}:${id}`
     if (renderedTools.has(key)) return
     renderedTools.add(key)
+    if (json) {
+      const state = error === undefined
+        ? { status: "completed", input, output: content?.map(item => item.text ?? "").join("\n") ?? "", title: name }
+        : { status: "error", input, error }
+      return out.emit("tool_use", sessionID, { part: { type: "tool", partID: key, id, tool: name, sessionID, messageID, state, elapsed } })
+    }
     const description = (name === "subagent" || name === "task") && typeof input.description === "string" ? input.description : ""
     const text = renderTool({ name, input, content, metadata, error, directory: options.directory, prefixed: !!description, color: color(),
       phase: elapsed === undefined ? undefined : "completed", elapsed, callID: options.debug ? key : undefined })
@@ -136,19 +148,15 @@ export async function run(client: Client, options: RunOptions) {
     line(sessionID, description ? prefix(description, text) : text)
   }
 
-  const children = new Map<string, string[]>()
   const discover = async (parentID: string) => {
-    const ids: string[] = []
     let cursor: string | undefined
     do {
       const result = await client.session.list({ parentID, limit: 200, ...(cursor ? { cursor } : {}) }, { signal })
       for (const child of result.data) {
-        ids.push(child.id)
-        sessions.set(child.id, { label: child.title ?? child.id, parentID })
+        sessions.set(child.id, { label: child.title ?? sessions.get(child.id)?.label ?? child.id, parentID })
       }
       cursor = result.cursor.next ?? undefined
     } while (cursor)
-    children.set(parentID, ids)
   }
 
   const replay = async (id: string) => {
@@ -161,12 +169,12 @@ export async function run(client: Client, options: RunOptions) {
     } while (cursor)
     for (const message of messages.reverse()) {
       if (message.type !== "assistant") continue
-      if (message.content.length) heading(id, message.id, message.agent, message.model.id)
+      if (message.content.length || (json && message.finish)) heading(id, message.id, message.agent, message.model.id)
       let ordinal = 0
       let reasoningOrdinal = 0
       for (const content of message.content) {
         if (content.type === "text") print(id, message.id, ordinal++, content.text)
-        if (content.type === "reasoning") reasoning(id, message.id, reasoningOrdinal++, content.text)
+        if (content.type === "reasoning") print(id, message.id, reasoningOrdinal++, content.text, "reasoning")
         if (content.type === "tool" && (content.state.status === "completed" || content.state.status === "error")) {
           if (renderedTools.has(`${message.id}:${content.id}`)) continue
           if (content.name === "subagent" || content.name === "task") await flushChild(id, content.state.input, content.state.metadata)
@@ -174,7 +182,8 @@ export async function run(client: Client, options: RunOptions) {
             content.state.status === "error" ? content.state.error.message : undefined)
         }
       }
-      if (message.error) failure = new Error(message.error.message)
+      if (message.finish) out.step(id, message.id, message.finish, message)
+      if (message.error) fail(id, message.error.message)
     }
   }
 
@@ -184,10 +193,11 @@ export async function run(client: Client, options: RunOptions) {
     if (typeof description !== "string") return
     // Tool metadata identifies the exact child, even when multiple calls use
     // the same description. Fall back to matching session titles for older data.
-    const childID = typeof metadata?.sessionID === "string" ? metadata.sessionID : undefined
+    const childID = typeof metadata?.sessionID === "string" ? metadata.sessionID :
+      typeof input.sessionID === "string" && sessions.get(input.sessionID)?.parentID === parentID ? input.sessionID : undefined
     if (!childID || !sessions.has(childID)) await discover(parentID)
-    for (const id of childID ? [childID] : children.get(parentID) ?? []) {
-      if (!childID && sessions.get(id)?.label !== description) continue
+    for (const id of childID ? [childID] : sessions.keys()) {
+      if (!childID && (sessions.get(id)?.parentID !== parentID || sessions.get(id)?.label !== description)) continue
       if (!sessions.has(id)) sessions.set(id, { label: description, parentID })
       let pending = flushing.get(id)
       if (!pending) {
@@ -219,7 +229,7 @@ export async function run(client: Client, options: RunOptions) {
       if (error && typeof error === "object" && "_tag" in error && error._tag === "FormAlreadySettledError") return
       throw error
     }
-    failure ??= new Error("Interactive input is unavailable in CI")
+    fail(form.sessionID === "global" ? rootID! : form.sessionID, "Interactive input is unavailable in CI")
     line(form.sessionID, "Interactive input requested; cancelling in CI\n")
   }
 
@@ -230,7 +240,7 @@ export async function run(client: Client, options: RunOptions) {
     await client.permission.reply({ sessionID: request.sessionID, requestID: request.id, decision: options.auto ? "once" : "reject" }, { signal })
     line(request.sessionID, `Permission ${options.auto ? "approved once" : "rejected"}: ${request.action} (${request.resources.join(", ")})\n`)
     if (options.auto) return
-    failure ??= new Error(`Permission denied: ${request.action} (${request.resources.join(", ")})`)
+    fail(request.sessionID, `Permission denied: ${request.action} (${request.resources.join(", ")})`)
     await client.session.interrupt({ sessionID: request.sessionID }, { signal })
   }
 
@@ -242,6 +252,7 @@ export async function run(client: Client, options: RunOptions) {
         return
       }
       const event = item.value
+      if (event.type === "experimental.job.updated" && sessions.has(event.data.info.sessionID)) registerJob(event.data.info)
       if (event.type === "session.created" && event.data.parentID && sessions.has(event.data.parentID)) {
         sessions.set(event.data.sessionID, { label: event.data.title ?? event.data.sessionID, parentID: event.data.parentID })
         line(event.data.sessionID, `Subagent session created · ${event.data.sessionID}\n`)
@@ -260,12 +271,19 @@ export async function run(client: Client, options: RunOptions) {
         executing.add(event.data.sessionID)
         line(event.data.sessionID, "Execution started\n")
       }
+      if (event.type === "session.retry.scheduled") {
+        out.emit("retry", event.data.sessionID, { messageID: event.data.assistantMessageID, attempt: event.data.attempt, nextRetryAt: event.data.at })
+        const seconds = Math.max(0, Math.ceil((event.data.at - Date.now()) / 1000))
+        line(event.data.sessionID, `[run] Retry ${event.data.attempt} scheduled in ${seconds}s\n`)
+      }
       if (event.type === "session.text.ended") {
         print(event.data.sessionID, event.data.assistantMessageID, event.data.ordinal, event.data.text)
       }
       if (event.type === "session.reasoning.ended") {
-        reasoning(event.data.sessionID, event.data.assistantMessageID, event.data.ordinal, event.data.text)
+        print(event.data.sessionID, event.data.assistantMessageID, event.data.ordinal, event.data.text, "reasoning")
       }
+      if (event.type === "session.usage.updated") out.usage.set(event.data.sessionID, event.data)
+      if (event.type === "session.step.ended") out.step(event.data.sessionID, event.data.assistantMessageID, event.data.finish, event.data)
       if (event.type === "session.step.started") {
         executing.add(event.data.sessionID)
         heading(event.data.sessionID, event.data.assistantMessageID, event.data.agent, event.data.model.id)
@@ -285,6 +303,11 @@ export async function run(client: Client, options: RunOptions) {
       if (event.type === "session.tool.progress") {
         const key = `${event.data.assistantMessageID}:${event.data.id}`
         const tool = active.get(key)
+        const childID = event.data.metadata?.sessionID
+        if (tool?.name === "subagent" && typeof childID === "string" && !sessions.has(childID)) {
+          const label = typeof tool.input.description === "string" ? tool.input.description : childID
+          sessions.set(childID, { label, parentID: event.data.sessionID })
+        }
         const shellID = event.data.metadata?.shellID
         if (tool && typeof shellID === "string" && tool.shellID !== shellID) {
           tool.shellID = shellID
@@ -302,7 +325,7 @@ export async function run(client: Client, options: RunOptions) {
         if (tool?.name === "subagent" || tool?.name === "task") {
           // Recovery can involve I/O. Do not stop reading other children's live events.
           const pending = flushChild(event.data.sessionID, tool.input, event.data.metadata).then(finish).catch((error: unknown) => {
-            failure ??= error instanceof Error ? error : new Error(String(error))
+            fail(event.data.sessionID, error)
           })
           finishing.add(pending)
           void pending.finally(() => finishing.delete(pending))
@@ -310,7 +333,7 @@ export async function run(client: Client, options: RunOptions) {
       }
       if (event.type === "session.execution.failed") {
         line(event.data.sessionID, `Error: ${event.data.error.message}\n`)
-        failure = new Error(event.data.error.message)
+        fail(event.data.sessionID, event.data.error.message)
       }
       if (event.type === "session.execution.succeeded" || event.type === "session.execution.failed" || event.type === "session.execution.interrupted") {
         executing.delete(event.data.sessionID)
@@ -337,8 +360,8 @@ export async function run(client: Client, options: RunOptions) {
     if (connected.done) throw new Error("OpenCode event stream disconnected")
     consume = consumeEvents().catch((error: unknown) => {
       if (signal.aborted) return
-      failure = error instanceof Error ? error : new Error(String(error))
-      controller.abort(failure)
+      fail(rootID ?? "", error)
+      controller.abort(error)
       stop()
     })
     const model = resolveModel(options.model, options.variant)
@@ -413,28 +436,30 @@ export async function run(client: Client, options: RunOptions) {
 
     // Child sessions are separate streams. Reconcile persisted messages as well as
     // live events so fast children and event-stream gaps do not hide their output.
-    const pending = [rootID]
-    for (const id of pending) {
-      checkCancelled()
-      await discover(id)
-      for (const child of children.get(id) ?? []) if (!pending.includes(child)) pending.push(child)
+    if (!failure) {
+      await waitForJobs(client, rootID, signal, sessions, registerJob, jobs => {
+        writeStatus(`[run] Waiting for ${jobs.length} background job(s)\n`)
+        out.emit("background_wait", session.id, { jobs: jobs.map(({ id, kind, title }) => ({ id, kind, title })) })
+      }, discover)
+    } else {
+      for (const id of sessions.keys()) await discover(id)
     }
-    for (const id of pending.slice(1)) {
-      checkCancelled()
-      await client.experimental.session.wait({ sessionID: id }, { signal })
-    }
-    for (const id of pending) {
+    for (const id of sessions.keys()) {
       checkCancelled()
       await replay(id)
       const result = await client.session.get({ sessionID: id }, { signal })
+      if (result.tokens) out.usage.set(id, result)
       if (result.outcome === "failed" || result.outcome === "interrupted")
-        failure ??= new Error(`Session ${id} ${result.outcome}`)
+        fail(id, `Session ${id} ${result.outcome}`)
     }
     await drainFinishes()
     checkCancelled()
-    if (failure) throw failure
+    if (failure) throw failure.error
     completed = true
     return session.id
+  } catch (error) {
+    out.emit("error", failure?.sessionID ?? rootID ?? "", { error: { message: error instanceof Error ? error.message : String(error) } })
+    throw error
   } finally {
     clearInterval(progress)
     writeStatus(`[run] ${completed ? "Completed" : options.signal?.aborted ? "Cancelled" : "Failed"} · elapsed=${duration(Date.now() - started)} · active tools=${active.size}\n`)
@@ -445,6 +470,10 @@ export async function run(client: Client, options: RunOptions) {
     await consume
     await Promise.allSettled(finishing)
     await interrupting
+    if (rootID) {
+      await stopJobs(client, rootID, !completed, writeStatus)
+      out.summary(rootID)
+    }
   }
 }
 

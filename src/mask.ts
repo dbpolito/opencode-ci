@@ -64,6 +64,23 @@ export function createOutput(
   }
   return {
     auth: mask.auth,
+    writeJson(event: Record<string, unknown>) {
+      const auth = currentAuth?.()
+      if (auth) mask.auth(auth)
+      // Mask before encoding so even a numeric or quoted secret cannot break JSON.
+      const clean = (value: unknown): unknown => {
+        if (typeof value === "string") return mask.redact(value)
+        if (typeof value === "number" || typeof value === "boolean" || value === null) {
+          const encoded = JSON.stringify(value)
+          return mask.redact(encoded) === encoded ? value : "[REDACTED]"
+        }
+        if (Array.isArray(value)) return value.map(clean)
+        if (value && typeof value === "object")
+          return Object.fromEntries(Object.entries(value).map(([key, item]) => [mask.redact(key), clean(item)]))
+        return value
+      }
+      stdout.write(JSON.stringify(clean(event)) + "\n")
+    },
     write: (text: string) => output(stdout, text),
     writeStatus: (text: string) => output(stderr, text),
   }

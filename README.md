@@ -38,7 +38,13 @@ Give CI its own login so local and CI runs don't compete to rotate the same refr
 
 The runner reads `~/opencode-ci.auth.json` by default and saves rotated tokens there. For another path, use both `--auth-file PATH` and `--auth-output PATH`. Explicit auth inputs are not overwritten unless you supply an output path. Files are only rewritten when credentials change.
 
-Newer OpenCode checkouts also have native `auth import` / `auth export` commands. Their format differs from this runner's; [see compatibility and the proposed SDK integration](docs/native-auth.md).
+`run` and `models` also accept [native OpenCode auth exports](docs/native-auth.md) in the default file, `--auth-file`, or `--auth-env`. Refresh preserves the input format. A native export can contain inactive accounts. To give CI only the active login, filter it when you set up the credential file:
+
+```sh
+opencode auth export openai | npx --yes opencode-ci auth import --integration openai
+```
+
+`auth import` saves only the active account for each requested integration in the original CI format. It replaces the destination CI file, so include every integration you need. Use this format if older runners share the file.
 
 ## Claude Agent
 
@@ -72,7 +78,18 @@ npx opencode-ci run --thinking 'Review this repository' > review.log 2>&1
 
 Tools use OpenCode's compact rendering as soon as they are called (`$` for shell, `→` for read, `✱` for search), with a running status. Completed tool blocks include elapsed time and available exit/timeout information alongside their results. Subagent sessions and execution outcomes are labelled too. Every 30 seconds, a progress update lists active work, time remaining, and the last session event. It reports activity, not proof that a command is making progress; tool output still appears on completion.
 
-Use `--progress-interval 60` for fewer updates, or `--progress-interval 0` to disable them. `--debug` includes call IDs, SDK process commands, arguments, working directories, internal event details, and session event types. Warnings retain diagnostic context and causes without debug mode. Cancellation reports outstanding tools and whether the session interruption request was acknowledged; acknowledgement does not confirm every external/container process exited.
+Use `--progress-interval 60` for fewer updates, or `--progress-interval 0` to disable them. Scheduled retries still show the attempt number and wait time. `--debug` includes call IDs, SDK process commands, arguments, working directories, internal event details, and session event types. Warnings retain diagnostic context and causes without debug mode. Cancellation reports outstanding tools and whether the session interruption request was acknowledged; acknowledgement does not confirm every external/container process exited.
+
+The runner waits for background jobs and follow-up turns. A final `[usage]` line on stderr totals input, output, reasoning and cache tokens across the session tree, along with the SDK's estimated cost in USD. A zero cost can mean pricing is unavailable or the provider uses subscription billing.
+
+### JSON output
+
+```sh
+npx opencode-ci run --format json 'Review this repository' > events.jsonl
+jq -r 'select(.type == "text") | [.label, .part.text] | @tsv' events.jsonl
+```
+
+Each line is a JSON event. `sessionID`, `parentID` and `label` identify the speaker, including nested subagents. The main session has `parentID: null`. Events follow OpenCode's naming conventions: `step_start`, `text`, `reasoning` (with `--thinking`), `tool_use`, `step_finish`, `retry`, `background_wait`, and `error`. The runner adds a `usage` summary. Diagnostics stay on stderr. Treat JSON logs as sensitive: they include tool inputs and results.
 
 ### Secret masking
 
@@ -124,12 +141,13 @@ Only expose credentials to trusted code and PR authors. The review job runs only
 - Use `--auto` to approve permission requests once; configured denials still apply.
 - Failed sessions fail the job. The default timeout is 45 minutes; SIGINT and SIGTERM interrupt active work.
 - Each run starts a fresh session and database.
+- With a prompt argument, the runner waits up to one second for stdin to start, then reads it through EOF. For slow pipelines, send the entire prompt on stdin without a prompt argument.
 
 Project config and plugins load by default. Use `--skip-project-config` to skip checkout-provided configuration; it is not a sandbox. See [runtime behavior and configuration](docs/behavior.md) for details.
 
 ## Command options
 
-The CLI has `run`, `models`, `auth export`, and `--version`:
+The CLI has `run`, `models`, `auth export`, `auth import`, and `--version`:
 
 ```sh
 npx opencode-ci run --model openai/gpt-6-luna --agent build 'Review the changed files'
@@ -151,6 +169,7 @@ npx opencode-ci models --json
 | `--model provider/model#variant`, `-m` | Choose a model and optional variant |
 | `--variant NAME` | Use a variant of the chosen or default model |
 | `--agent NAME` | Choose an agent |
+| `--format default\|json` | Human-readable logs (default) or newline-delimited JSON events |
 | `--skill ID` | Require a skill by ID; repeat for multiple skills |
 | `--file PATH`, `-f` | Include a file, up to 10 MiB; repeat for multiple files |
 | `--thinking` | Print reasoning blocks when available |
@@ -164,7 +183,7 @@ npx opencode-ci models --json
 | `--auth-file PATH` | Read auth JSON from a specific file instead of `~/opencode-ci.auth.json` |
 | `--auth-output PATH` | Save refreshed auth JSON to a specific file (the default file is updated automatically) |
 
-`auth export` takes `--db PATH` and one or more `--integration ID` flags. It writes to `~/opencode-ci.auth.json` unless you set `--output PATH`.
+`auth export` reads a local database via `--db PATH`. `auth import` reads a native OpenCode export from stdin. Both require one or more `--integration ID` flags and write to `~/opencode-ci.auth.json` unless you set `--output PATH`.
 
 ## Working on this project
 
