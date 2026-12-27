@@ -5,13 +5,76 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { OpenCode } from "@opencode/sdk"
-import { getAuth, loadAuthIfExists, openAuthReader, parseAuth, saveAuth, seedAuth } from "../src/auth"
+import { getAuth, importAuth, loadAuthIfExists, openAuthReader, parseAuth, parseDocument, saveAuth, seedAuth } from "../src/auth"
 import { createOutput } from "../src/mask"
 
 const fixture = {
   openai: { type: "oauth" as const, methodID: "chatgpt-browser", access: "test-access", refresh: "test-refresh", expires: 123456, metadata: { accountID: "test-account" } },
   anthropic: { type: "key" as const, key: "test-key" },
 }
+
+test("native imports require unambiguous active accounts and validate selected values", () => {
+  const entry = { integrationID: "openai", active: true, value: fixture.openai }
+  const source = JSON.stringify([entry, { integrationID: "anthropic", active: true, value: fixture.anthropic }])
+  expect(importAuth(source, ["openai", "anthropic"])).toEqual(fixture)
+  expect(() => importAuth(source, ["openai", "missing"])).toThrow("exactly one active credential for missing")
+  expect(() => importAuth(JSON.stringify([entry, entry]), ["openai"])).toThrow("exactly one active credential")
+  expect(() => importAuth(JSON.stringify([{ ...entry, active: false }]), ["openai"])).toThrow("exactly one active credential")
+  expect(() => importAuth(JSON.stringify([{ ...entry, value: { type: "oauth" } }]), ["openai"])).toThrow("Invalid OAuth credential")
+  expect(() => importAuth(JSON.stringify(fixture), ["openai"])).toThrow("export array")
+})
+
+test("native refresh preserves inactive credentials, ordering and labels in place and in a new file", async () => {
+  const temp = await mkdtemp(join(tmpdir(), "opencode-ci-native-"))
+  try {
+    const path = join(temp, "native.json")
+    const entry = { integrationID: "openai", id: "current", label: "CI account", active: true, value: fixture.openai }
+    const inactive = { ...entry, id: "other", active: false, value: { type: "key", key: "unused" } }
+    const native = [inactive, entry]
+    const source = JSON.stringify(native, null, 2)
+    const document = parseDocument(source)
+    expect(document.auth).toEqual({ openai: fixture.openai })
+    await writeFile(path, source)
+    await saveAuth(path, document.auth, document)
+    expect(await readFile(path, "utf8")).toBe(source)
+    const rotated = { ...fixture.openai, refresh: "rotated" }
+    for (const dest of [path, join(temp, "copy.json")]) {
+      await saveAuth(dest, { openai: rotated }, document)
+      expect(JSON.parse(await readFile(dest, "utf8"))).toEqual([inactive, { ...entry, value: rotated }])
+      expect((await stat(dest)).mode & 0o777).toBe(0o600)
+    }
+    await expect(saveAuth(path, fixture)).rejects.toThrow("Refusing to replace")
+    expect(() => parseAuth(JSON.stringify([inactive]))).toThrow("exactly one active")
+  } finally { await rm(temp, { recursive: true, force: true }) }
+})
+
+test("in-place refresh merges unrelated edits and refuses stale account or token updates", async () => {
+  const temp = await mkdtemp(join(tmpdir(), "opencode-ci-concurrent-"))
+  try {
+    const path = join(temp, "auth.json")
+    const entry = { integrationID: "openai", id: "original", label: "CI", active: true, value: fixture.openai }
+    const source = parseDocument(JSON.stringify([entry]))
+    const other = { ...entry, id: "new", active: false }
+    const rotated = { openai: { ...fixture.openai, refresh: "rotated" } }
+    const renamed = { ...entry, label: "updated" }
+    await writeFile(path, JSON.stringify([other, renamed]))
+    await saveAuth(path, rotated, source, true)
+    expect(JSON.parse(await readFile(path, "utf8"))).toEqual([other, { ...renamed, value: rotated.openai }])
+    for (const accounts of [
+      [{ ...entry, value: { ...fixture.openai, refresh: "newer" } }],
+      [{ ...other, active: true }, { ...entry, active: false }],
+    ]) {
+      const latest = JSON.stringify(accounts, null, 2)
+      await writeFile(path, latest)
+      await saveAuth(path, source.auth, source, true)
+      await expect(saveAuth(path, rotated, source, true)).rejects.toThrow("changed during the run")
+      expect(await readFile(path, "utf8")).toBe(latest)
+    }
+    await writeFile(path, JSON.stringify(rotated))
+    await expect(saveAuth(path, { openai: { ...fixture.openai, refresh: "new" } },
+      { auth: { openai: fixture.openai } }, true)).rejects.toThrow("changed during the run")
+  } finally { await rm(temp, { recursive: true, force: true }) }
+})
 
 test("validates credentials and upgrades legacy OpenAI auth", () => {
   expect(() => parseAuth("not json")).toThrow("Invalid auth JSON")
@@ -70,6 +133,7 @@ test("imports and exports OAuth and key credentials through an isolated SDK data
       const legacy = { ...fixture, azure: { type: "key", key: "azure-key", metadata: { resourceName: "old", label: "work" }, configuration: { resourceName: "current" } } }
       await seedAuth(host.credential, parseAuth(JSON.stringify(legacy)))
       const list = await host.credential.list()
+      expect(importAuth(JSON.stringify(list), ["openai"])).toEqual({ openai: fixture.openai })
       expect(Object.fromEntries(list.filter((entry) => entry.active).map((entry) => [entry.integrationID, entry.value]))).toEqual({
         ...fixture,
         azure: { type: "key", key: "azure-key", metadata: { resourceName: "current", label: "work" } },

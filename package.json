@@ -29,7 +29,7 @@
     "typecheck": "bunx tsc --noEmit"
   },
   "dependencies": {
-    "@opencode/sdk": "^2.5.1",
+    "@opencode/sdk": "^2.6.7",
     "commander": "15.0.0"
   },
   "devDependencies": {

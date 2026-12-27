@@ -61,6 +61,14 @@ test("progress identifies active work, remaining time, and cancellation; timer s
   expect(output).toHaveLength(count)
 })
 
+test("reports scheduled retries without exposing provider errors", async () => {
+  const f = fixture()
+  f.events.push({ type: "session.retry.scheduled", data: { sessionID: "root", attempt: 2, at: Date.now() - 1000, error: { message: "private details" } } })
+  await f.execute()
+  expect(f.output.join("")).toContain("Retry 2 scheduled in 0s")
+  expect(f.output.join("")).not.toContain("private details")
+})
+
 test("debug reports event types without dumping event payloads", async () => {
   const f = fixture({ debug: true, progressInterval: 0 })
   f.events.push({ type: "session.step.started", data: { sessionID: "root", assistantMessageID: "message", agent: "build", model: { id: "model" }, private: "not-printed" } })

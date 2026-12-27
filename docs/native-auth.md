@@ -1,6 +1,27 @@
 # OpenCode's native auth import/export
 
-The CLI import/export behavior below was checked against OpenCode commit `4c33a253aa` (September 29, 2026, [PR #52139](https://github.com/anomalyco/opencode/pull/52139)). The runner uses `@opencode/sdk@2.5.1` and the SDK's `credential.create()` method to seed its temporary host.
+The native credential format was verified with OpenCode CLI 2.6.7. The runner uses `@opencode/sdk` 2.6.7 and `credential.create()` to seed its temporary host.
+
+## Use a native export directly
+
+`run` and `models` recognize native arrays and the original CI object in `~/opencode-ci.auth.json`, `--auth-file`, and `--auth-env`. Each integration in a native array needs exactly one active credential. Only active credentials are loaded into the SDK. Refresh updates their values and retains inactive accounts, IDs, labels, ordering, and other entry fields. Explicit inputs need `--auth-output` to save changes.
+
+```sh
+(umask 077; opencode auth export openai > ci-native.json)
+npx opencode-ci models openai --auth-file ci-native.json --auth-output ci-native.json
+```
+
+Native exports include all saved accounts for the selected integration. Prefer a dedicated CI credential. Existing CI files need no migration.
+
+For in-place refresh, the runner merges rotated values into the current file and refuses to overwrite a conflicting token or account selection. Serialize jobs sharing a file: the final check and atomic rename are separate operations.
+
+## Convert a native export for older runners or to limit access
+
+```sh
+opencode auth export openai | npx --yes opencode-ci auth import --integration openai
+```
+
+This writes `~/opencode-ci.auth.json` with mode `0600`. Use `--output PATH` for a different destination. The command replaces a CI file with the requested integrations and refuses to overwrite a native array. Repeat `--integration ID` to select more than one from a single export. Each requested integration must have exactly one active account. Missing, ambiguous, or invalid selections fail before the file is written.
 
 ## Commands
 
@@ -31,7 +52,7 @@ Repeated import does **not** update rotated tokens. It is a transfer tool, not c
 
 ## Fit for opencode-ci
 
-Our current auth file is an object keyed by integration ID with one credential value per integration. Native exports are not accepted by `parseAuth` as-is. Do not substitute a native export in the current workflow.
+The original CI format is an object keyed by integration ID with one credential value per integration. `opencode-ci auth export` and `opencode-ci auth import` both produce this format.
 
 Older key credentials may have setup-form answers in `configuration`. The runner accepts them and merges them into `metadata` for the SDK, with the legacy answers taking precedence on conflicts.
 

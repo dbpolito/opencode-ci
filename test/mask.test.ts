@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { stripVTControlCharacters } from "node:util"
-import { createMask } from "../src/mask"
+import { createMask, createOutput } from "../src/mask"
 import type { Auth } from "../src/auth"
 import { assistant, fixture } from "./helpers"
 
@@ -11,6 +11,13 @@ const auth = {
   },
   anthropic: { type: "key", key: "provider-key-value", configuration: { headers: { authorization: "custom-header-secret" } } },
 } satisfies Auth
+
+test("JSON masks numeric secrets in tool inputs without corrupting unrelated numbers", () => {
+  let output = ""
+  const mask = createOutput({ API_KEY: "12345678" }, { write(chunk) { output += chunk; return true } })
+  mask.writeJson({ input: [12345678, "12345678", 123456789, 42] })
+  expect(JSON.parse(output)).toEqual({ input: ["[REDACTED]", "[REDACTED]", "[REDACTED]", 42] })
+})
 
 test("masks sensitive environment values literally, longest matches first", () => {
   const mask = createMask({
