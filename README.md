@@ -21,30 +21,37 @@ npx opencode-ci run --model openai/gpt-6-luna 'Review this repository'
 
 ## Use your OpenCode login in CI
 
-Give CI its own login so local and CI runs don't compete to rotate the same refresh token.
+Give CI its own login so local and CI runs don't compete to rotate the same refresh token. You can keep your personal OpenCode session running.
 
-1. Log in with OpenCode. For ChatGPT Plus/Pro, choose OpenAI's ChatGPT OAuth method.
-2. Export the login:
+For GitHub Actions, sign in to `gh`, replace `OWNER/REPO` below, and run the whole block in Bash. For ChatGPT Plus/Pro, choose OpenAI's ChatGPT OAuth method and finish the browser login.
 
-   ```sh
-   npx --yes opencode-ci@latest auth export \
-     --db "$(opencode debug paths db)" \
-     --integration openai
-   ```
+```bash
+(
+  set -euo pipefail
+  repo=OWNER/REPO
+  dir=$(mktemp -d)
+  trap 'rm -rf -- "$dir"' EXIT
 
-   This saves `~/opencode-ci.auth.json` with owner-only permissions (`0600`). Never commit or print it.
-3. For GitHub Actions, [save it as a repository secret and copy the example workflows](docs/github-actions.md#oauth).
-4. Log out and log in again locally to get a separate credential. Re-export only when CI needs reseeding.
+  XDG_DATA_HOME="$dir" opencode auth login openai --standalone
+  XDG_DATA_HOME="$dir" opencode auth export openai --standalone |
+    npx --yes opencode-ci@latest auth import --integration openai --output "$dir/auth.json"
+  gh secret set OPENCODE_CI_AUTH_JSON --repo "$repo" < "$dir/auth.json"
+)
+```
+
+`--standalone` starts a private OpenCode server and `XDG_DATA_HOME` gives it a temporary database. Only the active OpenAI credential goes to GitHub. The subshell removes the temporary files on exit, including on failure. Never print or commit the export.
+
+Next, [configure GitHub Actions to save refreshed tokens](docs/github-actions.md#oauth). Repeat the login only if CI needs a fresh credential. For other CI systems, replace `gh secret set` with your secret manager's upload command.
 
 The runner reads `~/opencode-ci.auth.json` by default and saves rotated tokens there. For another path, use both `--auth-file PATH` and `--auth-output PATH`. Explicit auth inputs are not overwritten unless you supply an output path. Files are only rewritten when credentials change.
 
-`run` and `models` also accept [native OpenCode auth exports](docs/native-auth.md) in the default file, `--auth-file`, or `--auth-env`. Refresh preserves the input format. A native export can contain inactive accounts. To give CI only the active login, filter it when you set up the credential file:
+`run` and `models` also accept [native OpenCode auth exports](docs/native-auth.md). Refresh preserves the input format, including inactive accounts. `auth import` selects the active account for each requested integration and replaces the destination file. Include every integration you need.
+
+If you already have a dedicated CI database, you can export directly to `~/opencode-ci.auth.json` (mode `0600`):
 
 ```sh
-opencode auth export openai | npx --yes opencode-ci auth import --integration openai
+npx --yes opencode-ci@latest auth export --db /path/to/ci/opencode.db --integration openai
 ```
-
-`auth import` saves only the active account for each requested integration in the original CI format. It replaces the destination CI file, so include every integration you need. Use this format if older runners share the file.
 
 ## Claude Agent
 

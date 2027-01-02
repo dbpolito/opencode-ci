@@ -12,16 +12,27 @@ For another repository, update the `github.repository` guard to name that reposi
 ## OAuth
 
 1. Set repository variable `OPENCODE_MODEL` to your model, for example `openai/gpt-6-luna`.
-2. [Export a dedicated CI login](../README.md#use-your-opencode-login-in-ci), then seed the repository secret:
+2. [Create an isolated CI login and upload it](../README.md#use-your-opencode-login-in-ci). The commands set `OPENCODE_CI_AUTH_JSON` without logging you out locally.
+3. Choose a credential below to save rotated tokens. The built-in `GITHUB_TOKEN` can't update Actions secrets.
+4. Commit the workflows and run **OpenCode auth keepalive** manually. A successful model request confirms the login. The save step runs only when credentials change, so check the next rotation to verify write access.
 
-   ```sh
-   gh secret set OPENCODE_CI_AUTH_JSON < "$HOME/opencode-ci.auth.json"
-   ```
+### GitHub App (recommended)
 
-3. Add `PAT_TOKEN` as a repository secret. Use a fine-grained PAT scoped to this repository with **Secrets: Read and write**. `GITHUB_TOKEN` cannot update secrets. The PAT is exposed only to the credential-save step.
-4. Commit the workflows and run **OpenCode auth keepalive** manually to check the setup.
+1. Create a private GitHub App with the repository permission **Secrets: Read and write**. Disable webhooks if you don't need them. Install it only on the target repository and approve the permission.
+2. Generate a private key. In **Settings → Secrets and variables → Actions**, add the full PEM as the secret `OPENCODE_APP_PRIVATE_KEY`. Add the App's **Client ID** as the variable `OPENCODE_APP_CLIENT_ID`.
+3. If migrating from a PAT, remove `PAT_TOKEN` after a successful write and check for other workflows using it before revoking the PAT.
 
-The auth file is refreshed even after a failed session when cleanup completes. GitHub-hosted runners are discarded after each job.
+The workflows mint a short-lived installation token for the current repository only when the auth file changes. The save step uses `gh secret set` to update `OPENCODE_CI_AUTH_JSON`. The token can overwrite any Actions secret in this repository. It runs on the same runner as the review, so keep the trust checks below.
+
+Prefer a dedicated App. If you reuse an App, anyone holding its key can request its new permissions. Check every installation and explicitly limit tokens issued by other workflows before approving broader access.
+
+### Fine-grained PAT (alternative)
+
+Leave `OPENCODE_APP_CLIENT_ID` unset and store a fine-grained PAT in `PAT_TOKEN` with **Secrets: Read and write** for this repository only. Track its expiration. Once the client ID is set, an App authentication failure fails the job even if a PAT is still configured.
+
+### Rotation and recovery
+
+The workflows check for rotated credentials even after a failed session. GitHub-hosted runners are discarded after each job. If saving fails, fix the GitHub write permission first. If the provider then rejects the stored login, repeat the isolated login above and start a new run.
 
 Repository secrets are loaded when a workflow is queued. Concurrent jobs can rotate the same OAuth credential and overwrite each other's saved tokens. Reviews use per-PR concurrency and cancel older reviews when a PR changes; keepalive has its own concurrency group. These groups do not serialize all users of the credential. A failed refresh or interrupted write-back may require a fresh login and reseed.
 

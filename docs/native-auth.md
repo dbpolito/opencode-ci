@@ -2,6 +2,8 @@
 
 The native credential format was verified with OpenCode CLI 2.6.7. The runner uses `@opencode/sdk` 2.6.7 and `credential.create()` to seed its temporary host.
 
+For a new CI setup, [create an isolated login](../README.md#use-your-opencode-login-in-ci). The examples below use the current OpenCode account. Use them with a dedicated CI session to avoid sharing a rotating refresh token with your personal session.
+
 ## Use a native export directly
 
 `run` and `models` recognize native arrays and the original CI object in `~/opencode-ci.auth.json`, `--auth-file`, and `--auth-env`. Each integration in a native array needs exactly one active credential. Only active credentials are loaded into the SDK. Refresh updates their values and retains inactive accounts, IDs, labels, ordering, and other entry fields. Explicit inputs need `--auth-output` to save changes.

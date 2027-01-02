@@ -25,7 +25,7 @@ jobs:
           OPENCODE_CI_AUTH_JSON: ${{ secrets.OPENCODE_CI_AUTH_JSON }}
         run: |
           umask 077
-          printf '%s' "$OPENCODE_CI_AUTH_JSON" > "$HOME/opencode-ci.auth.json"
+          printf '%s' "${OPENCODE_CI_AUTH_JSON:?}" > "$HOME/opencode-ci.auth.json"
       - name: Say hi with the published package
         working-directory: ${{ runner.temp }}
         env:
@@ -33,12 +33,29 @@ jobs:
         run: |
           npx --yes opencode-ci@latest models
           npx --yes opencode-ci@latest run --model "$OPENCODE_MODEL" --timeout 120 'Say hi. Do not use tools.'
-      - name: Save refreshed auth credentials
+
+      - name: Check for refreshed auth credentials
+        id: rotation
         if: always() && steps.auth.outcome == 'success'
         env:
-          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
           OPENCODE_CI_AUTH_JSON: ${{ secrets.OPENCODE_CI_AUTH_JSON }}
         run: |
+          jq -e '(type == "object" or type == "array") and length > 0' "$HOME/opencode-ci.auth.json" > /dev/null
           if ! cmp -s "$HOME/opencode-ci.auth.json" <(printf '%s' "$OPENCODE_CI_AUTH_JSON"); then
-            gh secret set OPENCODE_CI_AUTH_JSON --repo "$GITHUB_REPOSITORY" < "$HOME/opencode-ci.auth.json"
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Generate secret update token
+        id: app-token
+        if: always() && steps.rotation.outputs.changed == 'true' && vars.OPENCODE_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.OPENCODE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.OPENCODE_APP_PRIVATE_KEY }}
+          permission-secrets: write
+
+      - name: Save refreshed auth credentials
+        if: always() && steps.rotation.outputs.changed == 'true' && (vars.OPENCODE_APP_CLIENT_ID == '' || steps.app-token.outcome == 'success')
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.PAT_TOKEN }}
+        run: gh secret set OPENCODE_CI_AUTH_JSON --repo "$GITHUB_REPOSITORY" < "$HOME/opencode-ci.auth.json"
